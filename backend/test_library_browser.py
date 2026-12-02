@@ -154,3 +154,61 @@ def test_resumed_job_survives_library_refresh_and_library_files_remain_visible()
         for name in ("E01.mkv", "E02.mkv", "Other.mkv"):
             assert page.locator("#libraryTable tr").filter(has_text=name).count() == 1
         browser.close()
+
+
+def test_library_layout_and_controls_across_viewports():
+    long_name = "a" + "x" * 100 + ".mkv"
+    state = {
+        "files": [],
+        "library": [
+            {"name": long_name, "size": 20, "mtime": 1},
+            {"name": "z-other.mp4", "size": 10, "mtime": 2},
+        ],
+    }
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1366, "height": 900})
+        open_page(page, state)
+        page.get_by_role("button", name="Библиотека", exact=True).click()
+        page.locator("#libraryTable tr").first.wait_for()
+
+        long_row = page.locator("#libraryTable tr").filter(has_text=long_name)
+        long_row.locator('input[type="checkbox"]').check()
+        assert page.locator("#librarySelectedCount").inner_text() == "Выбрано: 1"
+        page.locator('[data-library-sort="size"]').click()
+        page.wait_for_function("document.querySelector('#libraryTable .file-name')?.textContent.startsWith('a')")
+        assert page.locator("#libraryTable .file-name").all_text_contents() == [long_name, "z-other.mp4"]
+        assert page.locator("#librarySelectedCount").inner_text() == "Выбрано: 1"
+
+        for width in (375, 768, 1366):
+            page.set_viewport_size({"width": width, "height": 900})
+            wrap = page.locator(".wrap")
+            assert wrap.evaluate("el => el.classList.contains('library-wide')")
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            assert long_row.evaluate("el => getComputedStyle(el).display") == ("flex" if width == 375 else "table-row")
+            assert long_row.get_by_role("button", name="Смотреть", exact=True).is_visible()
+            assert long_row.get_by_role("link", name="Скачать", exact=True).is_visible()
+            assert long_row.get_by_role("button", name="Удалить", exact=True).is_visible()
+
+            wrap_width = wrap.evaluate("el => el.getBoundingClientRect().width")
+            if width >= 768:
+                assert wrap_width > 720
+                assert wrap_width <= min(width, 1200)
+            else:
+                assert wrap_width == width
+            if width == 1366:
+                name_box = long_row.locator(".file-name").evaluate("el => el.getBoundingClientRect().toJSON()")
+                actions_box = long_row.locator(".file-actions").evaluate("el => el.getBoundingClientRect().toJSON()")
+                assert name_box["width"] >= 300
+                assert name_box["right"] <= actions_box["left"] + 1
+
+            for tab_name in ("Видео", "Торренты"):
+                page.get_by_role("button", name=tab_name, exact=True).click()
+                assert not wrap.evaluate("el => el.classList.contains('library-wide')")
+                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+                if width >= 768:
+                    assert wrap.evaluate("el => el.getBoundingClientRect().width <= 720")
+                page.get_by_role("button", name="Библиотека", exact=True).click()
+                assert wrap.evaluate("el => el.classList.contains('library-wide')")
+                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        browser.close()

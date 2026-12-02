@@ -212,6 +212,10 @@
     .explorer .file-actions { flex:1 0 100%; }
     .explorer .file-actions .controls { margin-left:36px !important; }
   }
+  @media (min-width:768px) {
+    .wrap.library-wide { max-width:1200px; }
+    .explorer .file-name { width:45%; }
+  }
   .library-groups { min-height:64px; }
   .library-group { margin:14px 0 8px; }
   .library-group-head { display:flex; justify-content:space-between; align-items:center; gap:8px; }
@@ -650,6 +654,7 @@ async function api(path, opts={}) {
 // ходу работы — разбор, загрузки, транскрибация) остаются скрытыми до нужды.
 
 function showTab(name, btn) {
+  document.querySelector(".wrap").classList.toggle("library-wide", name === "library");
   document.getElementById("tabVideo").classList.toggle("hidden", name !== "video");
   document.getElementById("tabTorrent").classList.toggle("hidden", name !== "torrent");
   document.getElementById("tabLibrary").classList.toggle("hidden", name !== "library");
