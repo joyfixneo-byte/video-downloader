@@ -1,5 +1,6 @@
 """Offline completion, publication failure and resume regressions."""
 import sys
+import hashlib
 import threading
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -9,7 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 with patch.object(threading.Thread, "start"):
     import app
-from test_torrent_files import make_torrent
+from test_torrent_files import bencode, make_torrent
 
 
 @pytest.fixture
@@ -18,8 +19,11 @@ def torrent(tmp_path, monkeypatch):
     staging = share / ".staging" / "tests"
     job = staging / "job"
     (job / "Show").mkdir(parents=True)
-    (job / ".meta.torrent").write_bytes(make_torrent(
-        "Show", [("first.mkv", 100), ("second.mkv", 200), ("third.mkv", 300)]))
+    (job / ".meta.torrent").write_bytes(bencode({b"info": {
+        b"name": b"Show", b"piece length": 100,
+        b"pieces": b"".join(hashlib.sha1(c * 100).digest() for c in (b"a", b"b", b"b", b"c", b"c", b"c")),
+        b"files": [{b"path": [name], b"length": size} for name, size in
+                   ((b"first.mkv", 100), (b"second.mkv", 200), (b"third.mkv", 300))]}}))
     (job / ".torrent_job").touch()
     monkeypatch.setattr(app, "SHARE_PATH", share)
     monkeypatch.setattr(app, "STAGING_DIR", staging)
@@ -92,9 +96,8 @@ def test_success_preserves_unselected_files_and_skeleton(torrent, unselected_siz
     remaining.write_bytes(b"b" * unselected_size)
     run(job)
     assert app.JOBS["job"]["state"] == "done"
-    assert len(processes) == 2
+    assert len(processes) == 1
     assert "--check-integrity=true" not in processes[0][0]
-    assert "--check-integrity=true" in processes[1][0]
     assert published(share) == ["first.mkv"]
     assert remaining.read_bytes() == b"b" * unselected_size
     assert (job / ".torrent_job").exists() and (job / ".meta.torrent").exists()
@@ -102,7 +105,7 @@ def test_success_preserves_unselected_files_and_skeleton(torrent, unselected_siz
     assert app._published_map(job) == {"Show/first.mkv": "first.mkv"}
     run(job, None)
     assert app.JOBS["job"]["state"] == "done"
-    assert len(processes) == 2, "empty selection must not restart the entire torrent"
+    assert len(processes) == 1, "empty selection must not restart the entire torrent"
 
 
 def test_recheck_failure_never_publishes(torrent, monkeypatch):
@@ -111,7 +114,7 @@ def test_recheck_failure_never_publishes(torrent, monkeypatch):
     procs = [Mock(stdout=iter([])), Mock(stdout=iter([]))]
     procs[0].wait.return_value = 0
     procs[1].wait.return_value = 1
-    monkeypatch.setattr(app.subprocess, "Popen", Mock(side_effect=procs))
+    monkeypatch.setattr(app, "_verify_torrent_data", Mock(side_effect=OSError("hash check failed")))
     run(job)
     assert app.JOBS["job"]["state"] == "error"
     assert published(share) == []
@@ -223,8 +226,8 @@ def test_auto_rest_continues_only_unpublished_files(torrent, monkeypatch):
     run(job, auto_rest=True)
     assert app.JOBS["job"]["state"] == "done"
     assert published(share) == ["first.mkv", "second.mkv", "third.mkv"]
-    assert "--select-file=2,3" in processes[2][0]
-    assert len(processes) == 4
+    assert "--select-file=2,3" in processes[1][0]
+    assert len(processes) == 2
 
 
 def test_same_basename_does_not_mark_another_path_published(torrent):
@@ -240,6 +243,7 @@ def test_library_list_returns_torrent_group_for_published_files(torrent):
     (job / ".torrent_job").touch()
     (share / "first.mkv").write_bytes(b"a" * 100)
     app._add_published(job, "Show/first.mkv", "first.mkv")
+    app._verify_torrent_data(job)
 
     item = next(f for f in app.library_list()["files"] if f["name"] == "first.mkv")
 
@@ -263,6 +267,6 @@ def test_add_files_at_completion_does_not_download_published_file_again(torrent,
     run(job, check_integrity=True)
     assert app.JOBS["job"]["state"] == "done"
     assert published(share) == ["first.mkv", "second.mkv"]
-    assert len(processes) == 3
+    assert len(processes) == 2
     assert all("--select-file=2" in cmd for cmd, _ in processes[1:])
     assert app._selected_indices(job) == set()

@@ -717,11 +717,16 @@ async function recheckRutracker() {
 }
 
 // Проверяем пароль обращением к защищённому эндпоинту. true — пароль подходит.
+let PASSWORD_ERROR = "";
 async function verifyAccess() {
   try {
     const res = await fetch("/api/files", { headers: headers() });
+    const retry = res.headers.get("Retry-After");
+    PASSWORD_ERROR = res.status === 429
+      ? `Слишком много ошибок. Верный пароль можно ввести сразу; для новой неверной попытки подождите ${retry || "несколько"} с.`
+      : "";
     return res.ok;
-  } catch (e) { return false; }
+  } catch (e) { PASSWORD_ERROR = ""; return false; }
 }
 
 async function savePw() {
@@ -734,7 +739,7 @@ async function savePw() {
     unlockApp();
   } else {
     PASSWORD = "";
-    hint.textContent = "Неверный пароль";
+    hint.textContent = PASSWORD_ERROR || "Неверный пароль";
   }
   btn.disabled = false;
 }
@@ -796,6 +801,7 @@ async function init() {
     PASSWORD = "";
     lockApp();
     document.getElementById("pwCard").classList.remove("hidden");
+    document.getElementById("pwHint").textContent = PASSWORD_ERROR;
   }
 }
 
@@ -1145,7 +1151,7 @@ async function loadTorrentJobs() {
       }
       el.dataset.jobState = t.state;
       el.querySelector(".name").textContent = t.title || "Торрент";
-      const states = { queued: "В очереди", downloading: "Скачивание", processing: "Обработка", paused: "На паузе", interrupted: "Прервано", done: "Готово", error: "Ошибка", cancelled: "Остановлено" };
+      const states = { queued: "В очереди", downloading: "Скачивание", processing: "Обработка", checking: "Проверка хэшей", unknown: "Состояние неизвестно — нужна проверка хэшей", paused: "На паузе", interrupted: "Прервано", done: "Готово", error: "Ошибка", cancelled: "Остановлено" };
       const pct = t.percent != null ? ` · ${Math.round(t.percent)}%` : "";
       const speed = t.state === "downloading" && t.speed ? ` · ${(t.speed / 1048576).toFixed(1)} МБ/с` : "";
       const eta = t.state === "downloading" && t.eta ? ` · осталось ~${fmtTime(t.eta)}` : "";
@@ -1155,10 +1161,12 @@ async function loadTorrentJobs() {
       const controls = el.querySelector(".controls");
       const action = active ? '<button class="ghost small" data-torrent-act="pause">Пауза</button>'
         : ["paused", "interrupted", "error", "cancelled"].includes(t.state) ? '<button class="ghost small" data-torrent-act="resume">Продолжить</button>' : "";
+      const verify = ["unknown", "paused", "interrupted", "error", "cancelled", "done"].includes(t.state)
+        ? '<button class="ghost small" data-torrent-act="verify">Проверить хэши</button>' : "";
       const deletion = el.dataset.deleting === "true"
         ? '<button class="ghost small" data-torrent-act="delete-keep">Удалить раздачу, сохранить файлы</button><button class="ghost small" data-torrent-act="delete-files">Удалить раздачу и файлы</button><button class="ghost small" data-torrent-act="delete-cancel">Отмена</button>'
         : '<button class="ghost small" data-torrent-act="delete">Удалить</button>';
-      setMarkupIfChanged(controls, action + deletion);
+      setMarkupIfChanged(controls, action + verify + deletion);
     }
   } catch (e) {
     hint.textContent = "Не удалось получить торренты: " + e.message;
@@ -1782,7 +1790,7 @@ const pauseBtn = jobId =>
 const resumeBtn = jobId =>
   `<button class="ghost small" onclick="resumeJob('${jobId}', this)">Продолжить</button>`;
 const recheckBtn = jobId =>
-  `<button class="ghost small" onclick="resumeJob('${jobId}', this, true)">Перечитать хэш</button>`;
+  `<button class="ghost small" onclick="resumeJob('${jobId}', this, true)">Проверить хэши</button>`;
 // JS-аргумент внутрь HTML-атрибута onclick: JSON-строка + экранирование
 // кавычек как сущностей. Без этого имя файла с " или ' рвало атрибут и
 // кнопка «Смотреть» переставала работать.
@@ -1808,16 +1816,10 @@ async function pauseJob(jobId, btn) {
   catch (e) { btn.disabled = false; btn.textContent = "Пауза"; alert("Не удалось: " + e.message); }
 }
 
-// Продолжить (с паузы) — тот же /resume, что и восстановление после краша
-// сервиса (см. resumeTorrent ниже); checkIntegrity=true добавляет
-// ?check_integrity=true (кнопка «Перечитать хэш»). Карточка на паузе уже
-// крутится в своём poll()-цикле — новый статус подхватится сам, повторно
-// его не запускаем (в отличие от resumeTorrent для карточки из /api/files).
 async function resumeJob(jobId, btn, checkIntegrity = false) {
   btn.disabled = true; btn.textContent = checkIntegrity ? "Проверяю…" : "Продолжаю…";
   try {
-    const q = checkIntegrity ? "?check_integrity=true" : "";
-    await api("/api/torrent/" + jobId + "/resume" + q, { method: "POST" });
+    await api("/api/torrent/" + jobId + (checkIntegrity ? "/verify" : "/resume"), { method: "POST" });
   } catch (e) {
     btn.disabled = false;
     alert("Не удалось: " + e.message);
@@ -2092,33 +2094,36 @@ function addTorrentFilesToggle(container, jobId, interrupted = false, collapsed 
           } else if (f.state === "gone") {
             status = '<span class="muted">был удалён</span>';
             actions = `<button class="ghost small" data-act="add" data-index="${f.index}">Скачать заново</button>`;
-          } else if (f.done) {
+          } else if (f.state === "done") {
             status = '<span class="done">готово</span>';
             actions = `<a class="dl small" href="${dlHref}" download>Скачать</a>`
               + `<button class="ghost small" onclick="openPlayer(`
               + `${attr(playUrl(jobId, f.path))}, ${attr(f.path)})">Смотреть</button>`
               + `<button class="ghost small" data-act="del" data-path="${escapeHtml(f.path)}">Удалить</button>`;
-          } else if (f.paused) {
-            status = `<span class="muted">На паузе ${f.percent ?? 0}%</span>`;
+          } else if (f.state === "unknown" || f.state === "checking") {
+            status = `<span class="muted">${f.state === "checking" ? "Проверяется" : "Состояние неизвестно"}</span>`;
+            actions = "";
+          } else if (f.paused || f.state === "paused") {
+            status = `<span class="muted">На паузе${f.percent != null ? " " + f.percent + "%" : ""}</span>`;
             actions = `<button class="ghost small" data-act="add" data-index="${f.index}">Продолжить</button>`;
           } else if (f.selected === false) {
             status = '<span class="muted">не выбран</span>';
             actions = `<button class="ghost small" data-act="add" data-index="${f.index}">Докачать</button>`;
           } else {
-            const pct = f.percent != null ? f.percent : 0;
+            const pct = f.percent != null ? f.percent : null;
             // interrupted — раздача сейчас не качается (упавший сервис), а не
             // просто пока не дошла очередь: не показываем «качается», это
             // вводит в заблуждение, будто прогресс сейчас идёт.
             const stopped = interrupted || ["paused", "interrupted", "error", "cancelled"].includes(container.dataset.jobState);
             status = stopped
-              ? `<span class="muted">Прервано ${pct}%</span>`
-              : `<span class="muted">качается… ${pct}%</span>`;
-            actions = `<button class="ghost small" data-act="pause" data-index="${f.index}">Пауза</button>`;
-            if (!stopped) {
+              ? `<span class="muted">${container.dataset.jobState === "paused" ? "На паузе" : "Прервано"}${pct != null ? " " + pct + "%" : ""}</span>`
+              : `<span class="muted">качается…${pct != null ? " " + pct + "%" : ""}</span>`;
+            actions = stopped ? "" : `<button class="ghost small" data-act="pause" data-index="${f.index}">Пауза</button>`;
+            if (!stopped && pct != null) {
               bar = `<div class="tfile-bar"><div class="tfile-bar-fill" style="width:${pct}%"></div></div>`;
             }
           }
-          if (f.index == null && !f.done && f.state !== "library") {
+          if (f.index == null && f.state !== "done" && f.state !== "library") {
             actions = '<span class="muted">Управление недоступно: нет метаданных</span>';
           }
           return `<div class="tfile-row">
@@ -2145,7 +2150,7 @@ function addTorrentFilesToggle(container, jobId, interrupted = false, collapsed 
       det.querySelector(".tfiles-body").innerHTML =
         `<span class="err">${escapeHtml(e.message)}</span>`;
     }
-    const active = ["queued", "downloading", "processing"].includes(container.dataset.jobState);
+    const active = ["queued", "downloading", "processing", "checking"].includes(container.dataset.jobState);
     if (det.open && (active || container.dataset.torrentList) && det.isConnected) refreshTimer = setTimeout(refresh, 2000);
   };
 
@@ -2241,6 +2246,12 @@ async function poll(jobId, el) {
     } else if (s.state === "queued") {
       meta.textContent = "В очереди…";
       setMarkupIfChanged(controls, stopBtn(jobId));
+    } else if (s.type === "torrent" && ["checking", "unknown", "interrupted"].includes(s.state)) {
+      const labels = { checking: "Проверка хэшей…", unknown: "Состояние неизвестно — нужна проверка хэшей", interrupted: "Прервано" };
+      meta.textContent = labels[s.state] + (s.error ? " · " + s.error : "");
+      setMarkupIfChanged(controls, s.state === "checking" ? "" :
+        (s.state === "interrupted" ? resumeBtn(jobId) : "") + recheckBtn(jobId));
+      addTorrentFilesToggle(el, jobId);
     } else if (s.state === "paused") {
       const pct = s.percent != null ? Math.round(s.percent) + "%" : "";
       meta.innerHTML = `<span class="muted">На паузе ${pct}</span>`;
@@ -2275,12 +2286,12 @@ async function poll(jobId, el) {
       meta.innerHTML = `<span class="done">Готово${sz}</span>`;
       const href = "/api/file/" + jobId;
       const fname = s.filename || s.title || "video.mp4";
-      controls.innerHTML =
+      controls.innerHTML = s.type === "torrent" ? "" :
         `<a class="dl" href="${href}">Скачать файл</a>` +
         playBtn(jobId, "", fname) +
         libBtn(jobId) +
         `<button class="ghost small" onclick="deleteJob('${jobId}', this)">Удалить с сервера</button>`;
-      controls.querySelector(".dl").addEventListener("click", ev => {
+      if (s.type !== "torrent") controls.querySelector(".dl").addEventListener("click", ev => {
         ev.preventDefault(); saveFile(href, fname, ev.currentTarget); });
       if (s.type === "torrent") addTorrentFilesToggle(el, jobId);
       loadFiles();
@@ -2331,8 +2342,7 @@ async function resumeTorrent(jobId, btn, checkIntegrity = false) {
   const old = btn.textContent;
   btn.textContent = checkIntegrity ? "Проверяю…" : "Возобновляю…";
   try {
-    const q = checkIntegrity ? "?check_integrity=true" : "";
-    await api("/api/torrent/" + jobId + "/resume" + q, { method: "POST" });
+    await api("/api/torrent/" + jobId + (checkIntegrity ? "/verify" : "/resume"), { method: "POST" });
     const job = btn.closest(".job");
     job.dataset.jobState = "queued";
     job.dataset.jobId = jobId;
@@ -2370,24 +2380,26 @@ async function loadFiles() {
       el.dataset.groupId = PLAYLIST_GROUPS[f.job_id] || f.job_id;
       el.dataset.groupTitle = PLAYLIST_TITLES[el.dataset.groupId] || f.title || f.filename || "Загрузка";
       el.dataset.sortName = f.title || f.filename || "Торрент";
-      el.dataset.sortStatus = f.interrupted ? "interrupted" : (f.skeleton ? "library" : "done");
-      el.dataset.jobState = f.interrupted ? "interrupted" : "done";
+      const torrentState = f.torrent ? (f.state || (f.interrupted ? "interrupted" : "unknown")) : null;
+      el.dataset.sortStatus = torrentState || (f.skeleton ? "library" : "done");
+      el.dataset.jobState = torrentState || "done";
       el.dataset.sortDate = String(f.mtime || 0);
       el.dataset.sortSize = String(f.size || 0);
       const href = "/api/file/" + f.job_id;
       const name = f.title || f.filename || "Торрент";
       let metaLine, controls;
-      if (f.interrupted) {
+      if (f.torrent && torrentState !== "done") {
         // Раздача прервана крашем/рестартом сервиса посреди докачки — раньше
         // такая карточка просто пропадала из списка, теперь показываем
         // прогресс и даём кнопку продолжить (см. list_files/_run_torrent).
         const p = f.progress || {};
-        metaLine = `Прервано — ${p.percent ?? 0}% `
-          + `(готово ${p.done_files ?? 0} из ${p.total_files ?? "?"} файлов)`;
-        controls = `<button class="ghost small" onclick="resumeTorrent('${f.job_id}', this)">Возобновить</button>`
-          + `<button class="ghost small" onclick="resumeTorrent('${f.job_id}', this, true)">Перечитать хэш</button>`
-          + (f.filename ? `<a class="dl" href="${href}">Скачать</a>` : "")
-          + (f.filename ? libBtn(f.job_id) : "")
+        const labels = { unknown: "Состояние неизвестно — нужна проверка хэшей", checking: "Проверка хэшей", paused: "На паузе", interrupted: "Прервано", error: "Ошибка", cancelled: "Остановлено", queued: "В очереди", downloading: "Скачивание" };
+        metaLine = (labels[torrentState] || "Состояние неизвестно")
+          + (p.percent != null ? ` — ${p.percent}%` : "") + (f.error ? " · " + escapeHtml(f.error) : "");
+        controls = (["paused", "interrupted", "error", "cancelled"].includes(torrentState)
+          ? `<button class="ghost small" onclick="resumeTorrent('${f.job_id}', this)">Возобновить</button>` : "")
+          + (["unknown", "paused", "interrupted", "error", "cancelled"].includes(torrentState)
+          ? `<button class="ghost small" onclick="resumeTorrent('${f.job_id}', this, true)">Проверить хэши</button>` : "")
           + `<button class="ghost small" onclick="deleteServerFile('${f.job_id}', this)">Удалить</button>`;
       } else if (f.skeleton) {
         // Файлы этой раздачи уехали в библиотеку, на сервере их нет — но сама
@@ -2402,7 +2414,7 @@ async function loadFiles() {
           : (f.remaining ? "удалится через " + fmtTime(f.remaining) : "скоро будет удалён");
         const when = fmtDate(f.mtime);
         metaLine = `${fmtSize(f.size)}${when ? " · скачано " + when : ""} · ${rem}`;
-        controls = `<a class="dl" href="${href}">Скачать</a>`
+        controls = f.torrent ? `<button class="ghost small" onclick="deleteServerFile('${f.job_id}', this)">Удалить</button>` : `<a class="dl" href="${href}">Скачать</a>`
           + (f.filename ? playBtn(f.job_id, "", f.filename) : "")
           + libBtn(f.job_id)
           + `<button class="ghost small" onclick="deleteServerFile('${f.job_id}', this)">Удалить</button>`;
@@ -2414,7 +2426,7 @@ async function loadFiles() {
       const dl = el.querySelector(".dl");
       if (dl) dl.addEventListener("click", ev => {
         ev.preventDefault(); saveFile(href, f.filename, ev.currentTarget); });
-      if (f.torrent) addTorrentFilesToggle(el, f.job_id, f.interrupted);
+      if (f.torrent) addTorrentFilesToggle(el, f.job_id, false);
       rows.push(el);
     });
     // Активные DOM-узлы сохраняются между обновлениями списка; poll() меняет

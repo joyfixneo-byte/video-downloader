@@ -1,0 +1,22 @@
+Пароль сгенерирован (можешь использовать его или свой): `[скрыто]` — 28 символов, букв/цифр, без спецсимволов (чтобы не экранировать в shell).
+
+## Как сменить пароль (на VM, по SSH)
+
+Пароль живёт в развёрнутом юните `/etc/systemd/system/video-downloader.service` (не в шаблоне репозитория). На VM выполни:
+
+```bash
+sudo sed -i '/^Environment=DOWNLOADER_PASSWORD=/d' /etc/systemd/system/video-downloader.service
+sudo sed -i '/^\[Service\]/a Environment=DOWNLOADER_PASSWORD=[скрыто]' /etc/systemd/system/video-downloader.service
+sudo systemctl daemon-reload
+sudo systemctl restart video-downloader
+```
+
+Первая строка удаляет старую строку с паролем (если была), вторая добавляет новую сразу после `[Service]`. Проверить:
+
+```bash
+systemctl show video-downloader -p Environment   # должна быть DOWNLOADER_PASSWORD=...
+```
+
+После рестарта на сайте нужно будет войти заново с новым паролем. Пароль в репозиторий не попадает — это правильно.
+
+Теперь коммичу и пушу код (без `vlc connect.jpg`):

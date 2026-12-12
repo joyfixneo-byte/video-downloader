@@ -4,11 +4,14 @@ import os
 import socket
 import sys
 import threading
+import hashlib
+import struct
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 from fastapi import HTTPException
+from test_torrent_files import bencode
 
 
 def load_instance(monkeypatch, tmp_path, name, instance_id):
@@ -45,8 +48,13 @@ def make_job(root, job_id, torrent=False):
     if torrent:
         (directory / ".torrent_job").touch()
         # Single-file torrent: expected length exceeds the downloaded file.
-        (directory / ".meta.torrent").write_bytes(
-            b"d4:infod6:lengthi100e4:name9:video.mkvee")
+        info = {b"length": 100, b"name": b"video.mkv", b"piece length": 100,
+                b"pieces": hashlib.sha1(b"x" * 100).digest()}
+        (directory / ".meta.torrent").write_bytes(bencode({b"info": info}))
+        (directory / "video.mkv.aria2").write_bytes(
+            struct.pack(">HII", 1, 1, 20) + hashlib.sha1(bencode(info)).digest()
+            + struct.pack(">IQQI", 100, 100, 0, 1) + b"\0" + b"\0" * 4)
+        (directory / ".managed").touch()
         (directory / ".selected").write_text("1")
     return directory
 

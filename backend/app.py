@@ -7,6 +7,7 @@
 import os
 import ctypes
 import errno
+import math
 import re
 import html
 import hashlib
@@ -19,6 +20,7 @@ import tempfile
 import ipaddress
 import mimetypes
 import threading
+from contextlib import contextmanager
 import traceback
 import subprocess
 import http.cookiejar
@@ -59,6 +61,12 @@ STAGING_DIR = SHARE_PATH / ".staging" / INSTANCE_ID if SHARE_PATH else None
 # Необязательный пароль. Если переменная окружения DOWNLOADER_PASSWORD задана,
 # то фронтенд должен присылать её в заголовке X-Access-Password.
 ACCESS_PASSWORD = os.environ.get("DOWNLOADER_PASSWORD", "").strip()
+# shortcut: лимит на процесс и отдельно на каждый инстанс; общее состояние потребует общей БД.
+_AUTH_FAILURE_COUNT = 0
+_AUTH_RETRY_AT = 0.0
+_AUTH_LAST_FAILURE_AT = 0.0
+_AUTH_MAX_DELAY_SECONDS = 300
+_AUTH_RESET_AFTER_SECONDS = 1800
 
 # Через сколько часов после скачивания удалять файлы (по умолчанию 3 часа).
 RETENTION_SECONDS = int(float(os.environ.get("RETENTION_HOURS", "3")) * 3600)
@@ -132,11 +140,27 @@ def _cleanup_loop():
 # --- Защита паролем --------------------------------------------------------
 
 async def check_password(request: Request):
+    global _AUTH_FAILURE_COUNT, _AUTH_RETRY_AT, _AUTH_LAST_FAILURE_AT
     if not ACCESS_PASSWORD:
         return  # пароль не настроен — пускаем всех
     sent = request.headers.get("x-access-password", "")
-    if sent != ACCESS_PASSWORD:
-        raise HTTPException(status_code=401, detail="Неверный пароль")
+    if sent == ACCESS_PASSWORD:
+        _AUTH_FAILURE_COUNT = 0
+        _AUTH_RETRY_AT = _AUTH_LAST_FAILURE_AT = 0.0
+        return
+
+    now = time.monotonic()
+    if now < _AUTH_RETRY_AT:
+        retry_after = math.ceil(_AUTH_RETRY_AT - now)
+        raise HTTPException(429, "Слишком много неверных попыток. Повторите позже.",
+                            headers={"Retry-After": str(retry_after)})
+    if now - _AUTH_LAST_FAILURE_AT >= _AUTH_RESET_AFTER_SECONDS:
+        _AUTH_FAILURE_COUNT = 0
+    _AUTH_FAILURE_COUNT += 1
+    _AUTH_LAST_FAILURE_AT = now
+    delay = min(_AUTH_MAX_DELAY_SECONDS, 2 ** min(_AUTH_FAILURE_COUNT - 1, 9))
+    _AUTH_RETRY_AT = now + delay
+    raise HTTPException(status_code=401, detail="Неверный пароль")
 
 
 # --- Вспомогательное -------------------------------------------------------
@@ -229,7 +253,7 @@ def _torrent_expected_sizes(job_dir: Path) -> dict:
 # список на весь модуль — иначе очередной маркер (как непустой .published)
 # сойдёт за «готовый файл раздачи» там, где его забыли перечислить, и станет
 # результатом задачи.
-SERVICE_FILES = {".torrent_job", ".selected", ".auto_rest", ".published", ".paused", ".paused_files", ".preserved"}
+SERVICE_FILES = {".torrent_job", ".selected", ".auto_rest", ".published", ".paused", ".paused_files", ".preserved", ".verified", ".managed"}
 
 
 def _published_map(job_dir: Path) -> dict:
@@ -298,6 +322,9 @@ def _real_job_files(job_dir: Path) -> list[Path]:
     (aria2 кладёт многофайловые торренты в подпапку с именем раздачи)."""
     if not job_dir.exists() or not job_dir.is_dir():
         return []
+    if (job_dir / ".torrent_job").is_file():
+        return [job_dir / row["path"] for row in _torrent_status_files(job_dir)
+                if row["done"] and row["state"] == "done"]
     sizes = _torrent_expected_sizes(job_dir)
     out = []
     for p in job_dir.rglob("*"):
@@ -343,7 +370,11 @@ def _resolve_ready_file(job_dir: Path, path: str = "") -> Path:
         rel = str(target.relative_to(base)).replace("\\", "/")
         sizes = _torrent_expected_sizes(job_dir)
         expected = sizes.get(rel, sizes.get(target.name))
-        if not _file_done(target, expected):
+        if (job_dir / ".torrent_job").is_file():
+            if not any(row["path"] == rel and row["state"] == "done" and row["done"]
+                       for row in _torrent_status_files(job_dir)):
+                raise HTTPException(409, "Готовность файла не подтверждена")
+        elif not _file_done(target, expected):
             raise HTTPException(409, "Файл ещё скачивается — дождитесь завершения")
         return target
     result = _result_file(job_dir)
@@ -543,12 +574,13 @@ def _torrent_ready_files(job_dir: Path) -> list[Path]:
     published = _published_map(job_dir)
     if not files or (selected is not None and selected - {f["index"] for f in files}):
         raise RuntimeError("Некорректный список выбранных файлов раздачи")
+    statuses = {row["index"]: row for row in _torrent_status_files(job_dir)}
     ready = []
     for f in files:
         if selected is not None and f["index"] not in selected:
             continue
         lib = published.get(f["path"])
-        if lib and SHARE_PATH and (SHARE_PATH / lib).is_file():
+        if lib and statuses[f["index"]]["state"] == "library":
             continue
         path = job_dir / f["path"]
         if not path.resolve().is_relative_to(job_dir.resolve()):
@@ -560,7 +592,7 @@ def _torrent_ready_files(job_dir: Path) -> list[Path]:
         if not path.resolve().is_relative_to(job_dir.resolve()):
             raise RuntimeError("Некорректный путь файла раздачи")
         _checked_work_path(path, job_dir)
-        if not _file_done(path, f["size"]):
+        if not statuses[f["index"]]["done"]:
             raise RuntimeError("Файл раздачи не докачан: " + f["path"])
         ready.append(path)
     if not ready and not any(SHARE_PATH and (SHARE_PATH / name).is_file()
@@ -934,14 +966,17 @@ def list_torrents():
         if directory:
             if not title and (directory / ".meta.torrent").is_file():
                 title = _torrent_root_name(directory / ".meta.torrent")
-            if not state:
+            if state not in ("queued", "downloading", "processing", "checking"):
                 try:
                     rows = _torrent_status_files(directory)
-                    selected = [f for f in rows if f.get("selected") or f.get("paused") or f.get("state") == "library"]
+                    selected = [f for f in rows if f.get("selected") or f.get("paused") or f.get("lib")]
                     total = sum(f.get("size") or 0 for f in selected)
                     done = sum((f.get("size") or 0) if f.get("done") else (f.get("downloaded") or 0) for f in selected)
-                    percent = min(100, int(done * 100 / total)) if total else None
-                    state = "paused" if (directory / ".paused").exists() or any(f.get("paused") for f in rows) else ("done" if selected and all(f.get("done") for f in selected) else "interrupted")
+                    unknown = (not rows or any(f["state"] == "unknown" for f in selected)
+                               or (not (directory / ".managed").exists() and not (directory / ".paused").exists()
+                                   and any(not f["done"] for f in selected)))
+                    percent = min(100, int(done * 100 / total)) if total and not unknown else None
+                    state = "unknown" if unknown else ("paused" if (directory / ".paused").exists() or any(f.get("paused") for f in rows) else ("done" if selected and all(f.get("done") for f in selected) else "error" if state == "error" else "interrupted"))
                 except (OSError, ValueError):
                     state = "interrupted"
         torrents.append({"job_id": jid, "title": title or "Торрент", "state": state or "interrupted",
@@ -967,6 +1002,11 @@ def delete_file(job_id: str):
     # чтобы нельзя было выйти за пределы папки загрузок.
     safe = job_id
     target = _job_dir(safe)
+    if (target / ".torrent_job").exists():
+        raise HTTPException(409, "Удаляйте раздачу на вкладке «Торренты»")
+    with JOBS_LOCK:
+        if JOBS.get(safe, {}).get("state") == "checking":
+            raise HTTPException(409, "Дождитесь окончания проверки")
     if target.exists() and target.is_dir():
         shutil.rmtree(target, ignore_errors=True)
     with JOBS_LOCK:
@@ -991,7 +1031,7 @@ def list_files():
                 state = job.get("state") if job else None
             # На паузе задача уже показана карточкой из /api/jobs — не дублируем
             # её здесь ещё раз как «прервана».
-            if state in ("queued", "downloading", "processing", "paused"):
+            if state in ("queued", "downloading", "processing", "paused", "checking"):
                 continue
             result = _result_file(d)
             is_torrent = (d / ".torrent_job").exists()
@@ -1007,9 +1047,9 @@ def list_files():
                 if selected_rows and not all(f["done"] for f in selected_rows):
                     interrupted = True
                     total = sum(f["size"] for f in selected_rows)
-                    done = sum(f["downloaded"] for f in selected_rows)
+                    done = sum(f["downloaded"] or 0 for f in selected_rows)
                     progress = {
-                        "percent": int(done * 100 / total) if total else 0,
+                        "percent": int(done * 100 / total) if total and all(f["downloaded"] is not None for f in selected_rows) else None,
                         "done_files": sum(1 for f in selected_rows if f["done"]),
                         "total_files": len(selected_rows),
                     }
@@ -1046,6 +1086,9 @@ def list_files():
                 "size": result.stat().st_size if result else None,
                 "remaining": remaining,
                 "torrent": is_torrent,
+                "state": ("unknown" if any(f["state"] == "unknown" for f in status if f["selected"])
+                          else "paused" if (d / ".paused").exists() else "interrupted" if interrupted
+                          else "done") if is_torrent else state,
                 "interrupted": interrupted,
                 "progress": progress,
                 "skeleton": skeleton,
@@ -1784,6 +1827,8 @@ def _run_torrent(job_id: str, source: str, select=None, auto_rest: bool = False,
         job_dir.mkdir(parents=True, exist_ok=True)
         # Маркер: эта папка — торрент-задача, автоочистка (_cleanup_loop) её не трогает.
         (job_dir / ".torrent_job").touch()
+        (job_dir / ".managed").touch()
+        (job_dir / ".verified").unlink(missing_ok=True)
         if auto_rest:
             (job_dir / ".auto_rest").touch()
         is_magnet = source.startswith("magnet:")
@@ -1903,12 +1948,15 @@ def _run_torrent(job_id: str, source: str, select=None, auto_rest: bool = False,
             code = proc.wait()
             if is_magnet:
                 _capture_magnet_metadata(job_dir, meta_target)
-            if code != 0:
+            # При проверенном возобновлении код 13 ведёт к локальной SHA-1-проверке ниже.
+            if code != 0 and not (check_integrity and code == 13):
                 raise RuntimeError(f"aria2 завершился с ошибкой (код {code}). Можно возобновить загрузку.")
+        with JOBS_LOCK:
+            JOBS[job_id].update(state="checking", percent=None, speed=None, eta=None)
+        _verify_torrent_data(job_dir)
+        with JOBS_LOCK:
+            JOBS[job_id].update(state="processing")
         real = _torrent_ready_files(job_dir)
-        if real and not check_integrity:
-            # Один дополнительный проход хэша; до него файлы не публикуются.
-            return _run_torrent(job_id, source, select, check_integrity=True)
         total_size = sum(p.stat().st_size for p in real)
         if not _drain_torrent_to_library(job_id, job_dir):
             raise RuntimeError("Не удалось опубликовать раздачу в библиотеку. Можно возобновить загрузку.")
@@ -2083,6 +2131,7 @@ def _torrent_piece_progress(job_dir: Path, files: list[dict]) -> dict[int, int]:
         length = int.from_bytes(raw[offset + 20:offset + 24], "big")
         bits = raw[offset + 24:offset + 24 + length]
         if (piece <= 0 or piece != info[b"piece length"] or total != sum(f["size"] for f in files)
+                or len(info[b"pieces"]) != ((total + piece - 1) // piece) * 20
                 or length != ((total + piece - 1) // piece + 7) // 8 or len(bits) != length):
             return {}
         result, start = {}, 0
@@ -2096,6 +2145,105 @@ def _torrent_piece_progress(job_dir: Path, files: list[dict]) -> dict[int, int]:
         return result
     except (OSError, ValueError, KeyError, IndexError, TypeError, HTTPException):
         return {}
+
+
+def _torrent_data_paths(job_dir: Path, files: list[dict]) -> list[Path]:
+    published = _published_map(job_dir)
+    paths = []
+    for f in files:
+        path = _checked_work_path(job_dir / f["path"], job_dir)
+        if not path.is_file() and f["path"] in published and SHARE_PATH:
+            name = published[f["path"]]
+            if not isinstance(name, str) or Path(name).name != name:
+                raise ValueError("Некорректная карта библиотеки")
+            path = _safe_share_file(name)
+        paths.append(path)
+    return paths
+
+
+def _torrent_signatures(paths: list[Path]) -> list:
+    signatures = []
+    for p in paths:
+        try:
+            s = p.stat()
+            signatures.append([s.st_size, s.st_mtime_ns])
+        except FileNotFoundError:
+            signatures.append(None)
+    return signatures
+
+
+def _torrent_verified_progress(job_dir: Path, files: list[dict]) -> dict[int, int]:
+    try:
+        saved = json.loads((job_dir / ".verified").read_text(encoding="utf-8"))
+        if (saved["meta"] != hashlib.sha256((job_dir / ".meta.torrent").read_bytes()).hexdigest()
+                or saved["signatures"] != _torrent_signatures(_torrent_data_paths(job_dir, files))):
+            return {}
+        return {int(k): int(v) for k, v in saved["progress"].items()}
+    except (OSError, ValueError, KeyError, TypeError, HTTPException):
+        return {}
+
+
+def _verify_torrent_data(job_dir: Path):
+    """Проверяет SHA-1 каждого куска локально, без запуска сетевой загрузки."""
+    meta = (job_dir / ".meta.torrent").read_bytes()
+    torrent, end = _bdecode(meta)
+    if end != len(meta):
+        raise ValueError("Некорректные метаданные торрента")
+    info = torrent[b"info"]
+    piece = info[b"piece length"]
+    hashes = info[b"pieces"]
+    files = _torrent_file_list(job_dir / ".meta.torrent")
+    total = sum(f["size"] for f in files)
+    if not isinstance(piece, int) or piece <= 0 or len(hashes) != ((total + piece - 1) // piece) * 20:
+        raise ValueError("Некорректная карта хэшей торрента")
+    paths = _torrent_data_paths(job_dir, files)
+    signatures = _torrent_signatures(paths)
+    progress = {f["index"]: 0 for f in files}
+    offsets = []
+    start = 0
+    for f in files:
+        offsets.append(start)
+        start += f["size"]
+    first = 0
+    for n in range((total + piece - 1) // piece):
+        start, end = n * piece, min(total, (n + 1) * piece)
+        while first < len(files) and offsets[first] + files[first]["size"] <= start:
+            first += 1
+        digest = hashlib.sha1()
+        overlaps = []
+        valid = True
+        i = first
+        while i < len(files) and offsets[i] < end:
+            f, path, offset = files[i], paths[i], offsets[i]
+            i += 1
+            a, b = max(start, offset), min(end, offset + f["size"])
+            if a >= b:
+                continue
+            overlaps.append((f["index"], b - a))
+            try:
+                with path.open("rb") as stream:
+                    stream.seek(a - offset)
+                    remaining = b - a
+                    while remaining:
+                        chunk = stream.read(min(remaining, 1024 * 1024))
+                        if not chunk:
+                            valid = False
+                            break
+                        digest.update(chunk)
+                        remaining -= len(chunk)
+            except FileNotFoundError:
+                valid = False
+            if not valid:
+                break
+        if valid and digest.digest() == hashes[n * 20:(n + 1) * 20]:
+            for index, size in overlaps:
+                progress[index] += size
+    if signatures != _torrent_signatures(paths):
+        raise RuntimeError("Файлы изменились во время проверки; повторите её")
+    data = {"meta": hashlib.sha256(meta).hexdigest(), "signatures": signatures, "progress": progress}
+    pending = job_dir / ".verified.part"
+    pending.write_text(json.dumps(data), encoding="utf-8")
+    pending.replace(job_dir / ".verified")
 
 
 def _selected_indices(job_dir: Path):
@@ -2140,82 +2288,45 @@ def _torrent_status_files(job_dir: Path) -> list[dict]:
                     заново или нет, решает человек;
       downloading — выбран и ещё качается;
       skipped     — при старте не выбирали, можно докачать."""
-    on_disk = {}
-    for p in job_dir.rglob("*"):
-        try:
-            _checked_work_path(p, job_dir)
-        except HTTPException:
-            continue
-        if not p.is_file() or _is_temp(p):
-            continue
-        if p.name in SERVICE_FILES or p.suffix.lower() == ".torrent":
-            continue
-        rel = str(p.relative_to(job_dir)).replace("\\", "/")
-        on_disk[rel] = _written_bytes(p)
-
-    def _row(path, full, downloaded, done, index=None, selected=True):
-        # percent — по реально записанным на диск байтам от полного размера
-        # файла (не по st_size: у sparse-файла aria2 он полный почти сразу
-        # после старта, из-за чего табличка показывала «качается... 99%» через
-        # секунду после добавления раздачи — см. _written_bytes).
-        if done:
-            pct = 100
-        elif full and downloaded:
-            pct = min(99, int(downloaded * 100 / full))
-        else:
-            pct = 0
-        return {"path": path, "size": full or downloaded, "downloaded": downloaded,
-                "done": done, "percent": pct, "index": index, "selected": selected,
-                "state": "done" if done else ("skipped" if not selected
-                                              else "downloading"),
-                "lib": None}
-
     meta = job_dir / ".meta.torrent"
-    if not meta.is_file():
-        # Без метаданных не знаем ожидаемый размер файла — запасная эвристика
-        # по соседнему .aria2 (годится только для одиночного файла, см. _file_done).
-        rows = [_row(rel, size, size, _file_done(job_dir / rel))
-                for rel, size in on_disk.items()]
-        return sorted(rows, key=lambda x: _natkey(x["path"]))
-
     try:
         expected = _torrent_file_list(meta)
-    except Exception:
-        rows = [_row(rel, size, size, _file_done(job_dir / rel))
-                for rel, size in on_disk.items()]
-        return sorted(rows, key=lambda x: _natkey(x["path"]))
+        paths = _torrent_data_paths(job_dir, expected)
+    except (OSError, ValueError, KeyError, IndexError, TypeError, HTTPException):
+        return []
+    progress = (_torrent_verified_progress(job_dir, expected) if (job_dir / ".verified").exists()
+                else _torrent_piece_progress(job_dir, expected))
     selected = _selected_indices(job_dir)
-    paused_files = _paused_indices(job_dir)
+    paused = _paused_indices(job_dir)
     published = _published_map(job_dir)
-    items = []
-    for f in expected:
-        downloaded = on_disk.get(f["path"])
-        if downloaded is None:
-            # Раздача уже докачана целиком: _run_torrent поднимает самый
-            # большой файл в корень job_dir, вложенный путь при этом теряется.
-            downloaded = on_disk.get(Path(f["path"]).name)
-        is_selected = selected is None or f["index"] in selected
-        done = downloaded is not None and downloaded >= f["size"]
-        row = _row(f["path"], f["size"], downloaded or 0, done,
-                   index=f["index"], selected=is_selected)
-        row["paused"] = f["index"] in paused_files
-        if row["paused"] and not done:
-            row["state"] = "paused"
-        lib = published.get(f["path"]) or published.get(Path(f["path"]).name)
-        if lib and not done and not is_selected:
-            # Файла на сервере нет, потому что он уехал в витрину. Сверяемся
-            # с витриной: файл оттуда могли удалить руками — тогда это не
-            # «готово», а «был, но удалён» (качать заново — решение человека).
-            in_share = bool(SHARE_PATH) and (SHARE_PATH / lib).is_file()
-            row.update(state="library" if in_share else "gone", lib=lib,
-                       done=in_share, percent=100 if in_share else 0)
-        items.append(row)
-    # Порядок как в самой раздаче (index): серии идут подряд 1,2,3… Раньше
-    # сортировали по размеру — порядок серий перемешивался. Другие сортировки
-    # (имя/размер/статус) фронт делает сам по клику на заголовок.
-    items.sort(key=lambda x: x["index"])
-    return items
-
+    with JOBS_LOCK:
+        checking = (JOBS.get(job_dir.name) or {}).get("state") == "checking"
+    rows = []
+    for f, path in zip(expected, paths):
+        index, size = f["index"], f["size"]
+        is_selected = selected is None or index in selected
+        lib = published.get(f["path"])
+        exists = path.is_file()
+        known = index in progress
+        downloaded = min(size, progress[index]) if known else None
+        done = known and downloaded == size and exists and path.stat().st_size >= size
+        if checking:
+            state = "checking"
+        elif lib and not exists:
+            state = "gone"
+        elif done:
+            state = "library" if lib and SHARE_PATH and path.parent == SHARE_PATH else "done"
+        elif index in paused or (job_dir / ".paused").exists() and is_selected:
+            state = "paused" if known else "unknown"
+        elif not is_selected and not lib:
+            state = "skipped"
+        else:
+            state = "downloading" if known else "unknown"
+        rows.append({"path": f["path"], "size": size, "downloaded": downloaded,
+                     "done": done, "percent": (100 if done else min(99, downloaded * 100 // size) if size and known else None),
+                     "index": index, "selected": is_selected, "paused": index in paused,
+                     "state": state, "lib": lib})
+    return rows
 
 # Предпросмотр файлов раздачи: magnet -> (только метаданные) -> .torrent на
 # диске -> список файлов. Токен живёт до TORRENT_META_TTL или до фактического
@@ -2347,11 +2458,6 @@ def torrent_job_files(job_id: str):
     if not job_dir.is_dir():
         raise HTTPException(404, "Задача не найдена")
     files = _torrent_status_files(job_dir)
-    progress = _torrent_piece_progress(job_dir, files)
-    for file in files:
-        if not file["done"] and file.get("index") in progress:
-            file["downloaded"] = progress[file["index"]]
-            file["percent"] = min(99, int(file["downloaded"] * 100 / file["size"])) if file["size"] else 0
     return {"files": files}
 
 
@@ -2367,30 +2473,52 @@ class TorrentDeleteRequest(BaseModel):
     delete_files: bool = False
 
 
+@contextmanager
+def _torrent_operation(job_id: str):
+    with JOBS_LOCK:
+        created = job_id not in JOBS
+        job = JOBS.setdefault(job_id, {"type": "torrent"})
+        if job.get("mutating") or job.get("deleting") or job.get("state") == "checking":
+            raise HTTPException(409, "Раздача занята")
+        job["mutating"] = True
+    try:
+        yield
+    finally:
+        with JOBS_LOCK:
+            if JOBS.get(job_id) is job:
+                job.pop("mutating", None)
+                if created:
+                    JOBS.pop(job_id, None)
+
+
 @app.post("/api/torrent/{job_id}/delete-file", dependencies=[Depends(check_password)])
 def torrent_delete_file(job_id: str, req: TorrentFileActionRequest):
     """Удаляет один файл раздачи (не всю задачу) — например, ненужную серию."""
-    safe = job_id
-    job_dir = _job_dir(safe)
-    if not job_dir.is_dir():
-        raise HTTPException(404, "Задача не найдена")
-    base = job_dir.resolve()
-    target = (job_dir / req.path).resolve()
-    try:
-        target.relative_to(base)
-    except ValueError:
-        raise HTTPException(400, "Некорректный путь")
-    _checked_work_path(job_dir / req.path, job_dir)
-    if not target.is_file():
-        raise HTTPException(404, "Файл не найден")
-    rel = str(target.relative_to(base)).replace("\\", "/")
-    sizes = _torrent_expected_sizes(job_dir)
-    expected = sizes.get(rel, sizes.get(target.name))
-    if not _file_done(target, expected):
-        raise HTTPException(409, "Файл ещё скачивается — дождитесь завершения")
-    target.unlink()
-    _play_cache_path(target).unlink(missing_ok=True)   # remux-кэш плеера, если был
-    return {"ok": True}
+    with _torrent_operation(job_id):
+        safe = job_id
+        with JOBS_LOCK:
+            if JOBS.get(safe, {}).get("state") == "checking":
+                raise HTTPException(409, "Дождитесь окончания проверки")
+        job_dir = _job_dir(safe)
+        if not job_dir.is_dir():
+            raise HTTPException(404, "Задача не найдена")
+        base = job_dir.resolve()
+        target = (job_dir / req.path).resolve()
+        try:
+            target.relative_to(base)
+        except ValueError:
+            raise HTTPException(400, "Некорректный путь")
+        _checked_work_path(job_dir / req.path, job_dir)
+        if not target.is_file():
+            raise HTTPException(404, "Файл не найден")
+        rel = str(target.relative_to(base)).replace("\\", "/")
+        sizes = _torrent_expected_sizes(job_dir)
+        expected = sizes.get(rel, sizes.get(target.name))
+        if not any(row["path"] == rel and row["done"] for row in _torrent_status_files(job_dir)):
+            raise HTTPException(409, "Файл ещё скачивается — дождитесь завершения")
+        target.unlink()
+        _play_cache_path(target).unlink(missing_ok=True)   # remux-кэш плеера, если был
+        return {"ok": True}
 
 
 @app.post("/api/torrent/{job_id}/add-files", dependencies=[Depends(check_password)])
@@ -2412,6 +2540,11 @@ def torrent_add_files(job_id: str, req: TorrentAddFilesRequest):
     meta = job_dir / ".meta.torrent"
     if not job_dir.is_dir() or not meta.is_file():
         raise HTTPException(400, "Для этой раздачи докачка недоступна")
+    rows = _torrent_status_files(job_dir)
+    with JOBS_LOCK:
+        active = (JOBS.get(safe) or {}).get("state") in ("queued", "downloading", "processing")
+    if not active and (not rows or any(row["state"] == "unknown" for row in rows if row["selected"] or row["paused"])):
+        raise HTTPException(409, "Сначала проверьте хэши раздачи")
     add = set(req.files)
     if not add:
         raise HTTPException(400, "Не выбраны файлы для докачки")
@@ -2422,8 +2555,10 @@ def torrent_add_files(job_id: str, req: TorrentAddFilesRequest):
     _require_disk_space(_selected_size(str(meta), sorted(add)))
     with JOBS_LOCK:
         job = JOBS.get(safe)
-        if job and job.get("deleting"):
+        if job and (job.get("deleting") or job.get("mutating")):
             raise HTTPException(409, "Раздача удаляется")
+        if job and job.get("state") == "checking":
+            raise HTTPException(409, "Дождитесь окончания проверки")
         if not (job_dir / ".torrent_job").is_file() or not meta.is_file():
             raise HTTPException(404, "Раздача не найдена")
         selected = _selected_indices(job_dir)
@@ -2460,8 +2595,10 @@ def torrent_pause_files(job_id: str, req: TorrentAddFilesRequest):
         raise HTTPException(400, "Некорректные номера файлов")
     with JOBS_LOCK:
         job = JOBS.get(job_id)
-        if job and job.get("deleting"):
+        if job and (job.get("deleting") or job.get("mutating")):
             raise HTTPException(409, "Раздача удаляется")
+        if job and job.get("state") == "checking":
+            raise HTTPException(409, "Дождитесь окончания проверки")
         if not (job_dir / ".torrent_job").is_file() or not meta.is_file():
             raise HTTPException(404, "Раздача не найдена")
         selected = _selected_indices(job_dir)
@@ -2483,8 +2620,10 @@ def torrent_delete(job_id: str, req: TorrentDeleteRequest):
         if not (job_dir / ".torrent_job").is_file():
             raise HTTPException(404, "Раздача не найдена")
         job = JOBS.get(job_id)
-        if job and job.get("deleting"):
+        if job and (job.get("deleting") or job.get("mutating")):
             raise HTTPException(409, "Раздача уже удаляется")
+        if job and job.get("state") == "checking":
+            raise HTTPException(409, "Дождитесь окончания проверки")
         if not job:
             job = JOBS[job_id] = {"type": "torrent", "state": "paused"}
         job["deleting"] = True
@@ -2549,6 +2688,31 @@ def torrent_delete(job_id: str, req: TorrentDeleteRequest):
     return {"ok": True, "warnings": warnings}
 
 
+@app.post("/api/torrent/{job_id}/verify", dependencies=[Depends(check_password)])
+def torrent_verify(job_id: str):
+    job_dir = _job_dir(job_id)
+    if not (job_dir / ".torrent_job").is_file() or not (job_dir / ".meta.torrent").is_file():
+        raise HTTPException(400, "Нет метаданных раздачи для проверки")
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if job and (job.get("mutating") or job.get("deleting") or job.get("state") in ("queued", "downloading", "processing", "checking")):
+            raise HTTPException(409, "Сначала остановите раздачу")
+        (job_dir / ".paused").touch()
+        JOBS[job_id] = {"type": "torrent", "state": "checking", "title": _torrent_root_name(job_dir / ".meta.torrent"), "error": None}
+
+    def verify():
+        try:
+            _verify_torrent_data(job_dir)
+            with JOBS_LOCK:
+                JOBS[job_id].update(state="paused", error=None)
+        except Exception as exc:
+            with JOBS_LOCK:
+                JOBS[job_id].update(state="unknown", error=str(exc)[:200])
+
+    threading.Thread(target=verify, daemon=True).start()
+    return {"ok": True}
+
+
 @app.post("/api/torrent/{job_id}/resume", dependencies=[Depends(check_password)])
 def torrent_resume(job_id: str, check_integrity: bool = False):
     """Возобновляет прерванную/приостановленную раздачу — перезапускает
@@ -2571,8 +2735,12 @@ def torrent_resume(job_id: str, check_integrity: bool = False):
         state = job.get("state") if job else None
         if job and job.get("deleting"):
             raise HTTPException(409, "Раздача удаляется")
-    if state in ("queued", "downloading", "processing"):
+    if state in ("queued", "downloading", "processing", "checking"):
         raise HTTPException(409, "Раздача уже качается")
+    rows = _torrent_status_files(job_dir)
+    if (not rows or not (job_dir / ".managed").exists() and not (job_dir / ".paused").exists()
+            or any(row["state"] == "unknown" for row in rows if row["selected"] or row["paused"])):
+        raise HTTPException(409, "Сначала проверьте хэши раздачи")
     _require_disk_space()
     if _count_active(JOBS, JOBS_LOCK,
                      ("queued", "downloading", "processing")) >= JOB_CEILING:
@@ -2583,7 +2751,7 @@ def torrent_resume(job_id: str, check_integrity: bool = False):
         raise HTTPException(409, "Нет выбранных файлов для продолжения")
     with JOBS_LOCK:
         job = JOBS.get(safe)
-        if job and (job.get("deleting") or job.get("state") in ("queued", "downloading", "processing")):
+        if job and (job.get("mutating") or job.get("deleting") or job.get("state") in ("queued", "downloading", "processing", "checking")):
             raise HTTPException(409, "Раздача занята")
         if not (job_dir / ".torrent_job").is_file() or not meta.is_file():
             raise HTTPException(404, "Раздача не найдена")
@@ -2597,7 +2765,7 @@ def torrent_resume(job_id: str, check_integrity: bool = False):
     threading.Thread(
         target=_run_torrent,
         args=(safe, str(meta), sorted(select) if select is not None else None),
-        kwargs={"check_integrity": check_integrity},
+        kwargs={"check_integrity": True},
         daemon=True).start()
     return {"ok": True}
 
@@ -2647,6 +2815,48 @@ def _safe_share_file(name: str) -> Path:
     return target
 
 
+def _unverified_library_torrents() -> set[str]:
+    """Имена SMB-файлов с известной, но неподтверждённой принадлежностью к торренту."""
+    if not SHARE_PATH:
+        return set()
+    directories = set(_iter_job_dirs())
+    root = SHARE_PATH / ".staging"
+    try:
+        _checked_work_path(root, SHARE_PATH)
+        if root.is_dir():
+            for instance in root.iterdir():
+                try:
+                    _checked_work_path(instance, SHARE_PATH)
+                except HTTPException:
+                    continue
+                if not instance.is_dir():
+                    continue
+                if (instance / ".torrent_job").is_file():
+                    directories.add(instance)
+                for job in instance.iterdir():
+                    try:
+                        _checked_work_path(job, SHARE_PATH)
+                        if job.is_dir() and (job / ".torrent_job").is_file():
+                            directories.add(job)
+                    except (OSError, HTTPException):
+                        continue
+    except (OSError, HTTPException):
+        pass
+    blocked = set()
+    for job in directories:
+        try:
+            _checked_work_path(job / ".published", job)
+            published = _published_map(job)
+            rows = {f["path"]: f for f in _torrent_status_files(job)}
+            for rel, name in published.items():
+                if isinstance(name, str) and rel != "__video__" and not rows.get(rel, {}).get("done"):
+                    blocked.add(name)
+        except (OSError, ValueError, TypeError, HTTPException):
+            blocked.update(name for rel, name in _published_map(job).items()
+                           if rel != "__video__" and isinstance(name, str))
+    return blocked
+
+
 class LibraryAddRequest(BaseModel):
     job_id: str
 
@@ -2657,30 +2867,31 @@ def library_add(req: LibraryAddRequest):
     Вызывается кнопкой «В библиотеку» на сайте. Для многофайловой раздачи
     (торрент с несколькими сериями/файлами) копирует ВСЕ готовые файлы, а не
     только самый большой — иначе часть серий молча терялась."""
-    _require_library()
-    # _job_dir строго проверяет ID и принадлежность папки текущему инстансу.
-    safe = req.job_id
-    job_dir = _job_dir(safe)
-    is_torrent = (job_dir / ".torrent_job").exists()
-    if is_torrent:
-        with JOBS_LOCK:
-            if JOBS.get(safe, {}).get("state") in ("queued", "downloading", "processing"):
-                raise HTTPException(409, "Дождитесь завершения загрузки раздачи")
-    try:
-        files = _torrent_ready_files(job_dir) if is_torrent else _real_job_files(job_dir)
-    except Exception as e:
-        raise HTTPException(409, str(e))
-    if not files:
-        raise HTTPException(404, "Файл не найден")
-    names = []
-    for f in files:
+    with _torrent_operation(req.job_id):
+        _require_library()
+        # _job_dir строго проверяет ID и принадлежность папки текущему инстансу.
+        safe = req.job_id
+        job_dir = _job_dir(safe)
+        is_torrent = (job_dir / ".torrent_job").exists()
+        if is_torrent:
+            with JOBS_LOCK:
+                if JOBS.get(safe, {}).get("state") in ("queued", "downloading", "processing", "checking"):
+                    raise HTTPException(409, "Дождитесь завершения загрузки раздачи")
         try:
-            names.append(_publish_torrent_file(job_dir, f) if is_torrent
-                         else _publish_to_share(f))
-        except Exception as e:  # noqa: BLE001
-            traceback.print_exc()
-            raise HTTPException(500, "Не удалось добавить в библиотеку: " + str(e))
-    return {"ok": True, "name": names[0], "names": names}
+            files = _torrent_ready_files(job_dir) if is_torrent else _real_job_files(job_dir)
+        except Exception as e:
+            raise HTTPException(409, str(e))
+        if not files:
+            raise HTTPException(404, "Файл не найден")
+        names = []
+        for f in files:
+            try:
+                names.append(_publish_torrent_file(job_dir, f) if is_torrent
+                             else _publish_to_share(f))
+            except Exception as e:  # noqa: BLE001
+                traceback.print_exc()
+                raise HTTPException(500, "Не удалось добавить в библиотеку: " + str(e))
+        return {"ok": True, "name": names[0], "names": names}
 
 
 @app.get("/api/library", dependencies=[Depends(check_password)])
@@ -2695,10 +2906,11 @@ def library_list():
         title = _torrent_root_name(job_dir / ".meta.torrent") or "Торрент"
         for rel, name in _published_map(job_dir).items():
             torrent_files[name] = {"torrent_job_id": job_dir.name, "torrent_title": title}
+    blocked = _unverified_library_torrents()
     items = []
     if SHARE_PATH.exists():
         for p in SHARE_PATH.iterdir():
-            if not p.is_file() or _is_temp(p):
+            if not p.is_file() or _is_temp(p) or p.name in blocked:
                 continue
             st = p.stat()
             items.append({"name": p.name, "size": st.st_size, "mtime": st.st_mtime,
@@ -2712,6 +2924,8 @@ def library_file(name: str):
     # Прямая ссылка для браузера — без пароля в заголовке (как /api/file).
     # Имена файлов видны только из защищённого паролем списка /api/library.
     target = _safe_share_file(name)
+    if target.name in _unverified_library_torrents():
+        raise HTTPException(409, "Состояние файла торрента не подтверждено — проверьте хэш")
     if not target.exists() or not target.is_file():
         raise HTTPException(404, "Файл не найден")
     return FileResponse(
@@ -2726,6 +2940,8 @@ def library_play(name: str, t: float = 0.0, probe: int = 0, diag: int = 0,
     Без пароля, как /api/library/file: <video> не умеет слать заголовок с
     паролем, а имя файла видно только из защищённого паролем /api/library."""
     target = _safe_share_file(name)
+    if target.name in _unverified_library_torrents():
+        raise HTTPException(409, "Состояние файла торрента не подтверждено — проверьте хэш")
     if not target.exists() or not target.is_file():
         raise HTTPException(404, "Файл не найден")
     return _play_response(target, t, probe, diag, a, hls)
@@ -3214,6 +3430,8 @@ def _resume_interrupted_torrents():
             continue
         if (d / ".paused").exists():
             continue
+        if not (d / ".managed").is_file():
+            continue
         meta = d / ".meta.torrent"
         if not meta.is_file():
             continue
@@ -3225,6 +3443,8 @@ def _resume_interrupted_torrents():
         except Exception:
             continue
         selected_rows = [f for f in status if f["selected"]]
+        if any(f["state"] == "unknown" for f in selected_rows):
+            continue
         if not selected_rows or all(f["done"] for f in selected_rows):
             continue  # уже всё готово или нечего качать — не наш случай
         if _count_active(JOBS, JOBS_LOCK,

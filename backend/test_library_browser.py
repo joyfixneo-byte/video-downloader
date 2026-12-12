@@ -26,6 +26,14 @@ def open_page(page, state):
             route.fulfill(json={"torrents": state.get("torrents", [])})
         elif path == "/api/torrent/manage123/files":
             route.fulfill(json={"files": [state["torrent_file"]]})
+        elif path == "/api/torrent/manage123/verify":
+            state["calls"].append((path, None))
+            if state.get("verify_error"):
+                route.fulfill(status=400, json={"detail": state["verify_error"]})
+            else:
+                state["torrents"][0]["state"] = "checking"
+                state["torrent_file"]["state"] = "checking"
+                route.fulfill(json={"ok": True})
         elif path in ("/api/torrent/manage123/pause-files", "/api/torrent/manage123/add-files"):
             data = request.post_data_json
             state["calls"].append((path, data))
@@ -211,4 +219,43 @@ def test_library_layout_and_controls_across_viewports():
                 page.get_by_role("button", name="Библиотека", exact=True).click()
                 assert wrap.evaluate("el => el.classList.contains('library-wide')")
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        browser.close()
+
+
+def test_unknown_torrent_requires_verification_before_playback_or_resume():
+    state = {
+        "files": [{"job_id": "manage123", "title": "Show", "filename": "E01.mkv",
+                   "torrent": True, "state": "unknown", "mtime": 1}],
+        "library": [], "calls": [],
+        "torrents": [{"job_id": "manage123", "title": "Show", "state": "unknown", "percent": None}],
+        "torrent_file": {"index": 1, "path": "Show/E01.mkv", "size": 100,
+                         "percent": None, "selected": True, "done": True, "state": "unknown"},
+    }
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        open_page(page, state)
+        server = page.locator('#serverList .job[data-job-id="manage123"]')
+        server.locator(".meta").get_by_text("Состояние неизвестно", exact=False).wait_for()
+        assert server.get_by_role("button", name="Смотреть").count() == 0
+        assert server.locator("a.dl").count() == 0
+        page.get_by_role("button", name="Торренты", exact=True).click()
+        torrent = page.locator('#torrentJobs .job[data-job-id="manage123"]')
+        torrent.locator(".meta").get_by_text("Состояние неизвестно", exact=False).wait_for()
+        assert torrent.get_by_role("button", name="Продолжить").count() == 0
+        torrent.get_by_text("Файлы в раздаче").click()
+        torrent.get_by_text("Show/E01.mkv").wait_for()
+        assert torrent.get_by_role("button", name="Смотреть").count() == 0
+        assert torrent.locator("a.dl").count() == 0
+        state["verify_error"] = "Нет метаданных торрента"
+        with page.expect_event("dialog") as error:
+            torrent.get_by_role("button", name="Проверить хэши").click()
+        assert error.value.message == "Не удалось: Нет метаданных торрента"
+        error.value.accept()
+        assert torrent.get_by_role("button", name="Проверить хэши").is_enabled()
+        state["calls"].clear()
+        del state["verify_error"]
+        torrent.get_by_role("button", name="Проверить хэши").click()
+        torrent.get_by_text("Проверка хэшей", exact=False).wait_for()
+        assert state["calls"] == [("/api/torrent/manage123/verify", None)]
         browser.close()
