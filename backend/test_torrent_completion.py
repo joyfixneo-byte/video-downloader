@@ -77,14 +77,14 @@ def test_completion_requires_exit_success_and_every_selected_file(torrent, monke
         assert app._selected_indices(job) == {1}
 
 
-def test_entire_selection_is_validated_before_any_publication(torrent):
+def test_partial_selection_publishes_only_verified_files(torrent):
     job, share, _ = torrent
     (job / "Show/first.mkv").write_bytes(b"a" * 100)
     (job / "Show/second.mkv").write_bytes(b"b" * 20)
     run(job, (1, 2), check_integrity=True)
     assert app.JOBS["job"]["state"] == "error"
-    assert published(share) == []
-    assert (job / "Show/first.mkv").exists()
+    assert published(share) == ["first.mkv"]
+    assert app._selected_indices(job) == {2}
     assert app._drain_torrent_to_library("job", job) is False
 
 
@@ -270,3 +270,28 @@ def test_add_files_at_completion_does_not_download_published_file_again(torrent,
     assert len(processes) == 2
     assert all("--select-file=2" in cmd for cmd, _ in processes[1:])
     assert app._selected_indices(job) == set()
+
+
+def test_verify_recovers_finished_episodes_without_network(torrent, monkeypatch):
+    job, share, processes = torrent
+    (job / "Show/first.mkv").write_bytes(b"a" * 100)
+    run(job)
+    (job / "Show").mkdir(exist_ok=True)
+    (job / "Show/first.mkv").write_bytes(b"x" * 100)
+    (job / "Show/second.mkv").write_bytes(b"b" * 199)
+    (job / "Show/third.mkv").write_bytes(b"c" * 300)
+    (job / ".selected").write_text("2,3")
+    assert app._torrent_status_files(job)[0]["state"] == "library"
+    (job / ".verified").replace(job / ".verified.previous")
+    assert app._torrent_status_files(job)[0]["state"] == "library"
+    monkeypatch.setattr(threading.Thread, "start", lambda self: self.run())
+    app.torrent_verify("job")
+    assert len(processes) == 1
+    assert published(share) == ["first.mkv", "third.mkv"]
+    assert app._selected_indices(job) == {2}
+    assert app.JOBS["job"]["state"] == "paused"
+    (job / "Show/second.mkv").write_bytes(b"b" * 200)
+    app.torrent_verify("job")
+    assert app.JOBS["job"]["state"] == "done"
+    assert published(share) == ["first.mkv", "second.mkv", "third.mkv"]
+    assert not (job / ".paused").exists()

@@ -253,7 +253,7 @@ def _torrent_expected_sizes(job_dir: Path) -> dict:
 # список на весь модуль — иначе очередной маркер (как непустой .published)
 # сойдёт за «готовый файл раздачи» там, где его забыли перечислить, и станет
 # результатом задачи.
-SERVICE_FILES = {".torrent_job", ".selected", ".auto_rest", ".published", ".paused", ".paused_files", ".preserved", ".verified", ".managed"}
+SERVICE_FILES = {".torrent_job", ".selected", ".auto_rest", ".published", ".paused", ".paused_files", ".preserved", ".verified", ".verified.previous", ".managed"}
 
 
 def _published_map(job_dir: Path) -> dict:
@@ -565,6 +565,19 @@ def _require_disk_space(need_bytes: int = 0):
         raise HTTPException(
             507, f"На диске сервера почти нет места (свободно {_gb(free)}). "
             "Удалите ненужные файлы в карточке «Библиотека SMB» и повторите.")
+
+
+def _publish_verified_selection(job_dir: Path, rows: list[dict]):
+    """После проверки переносит готовые серии независимо от неполных."""
+    if not rows:
+        raise RuntimeError("Не удалось прочитать список файлов раздачи")
+    for row in rows:
+        if row["selected"] and row["done"] and not row["paused"]:
+            if row["lib"] and _safe_share_file(row["lib"]).is_file():
+                continue
+            path = _checked_work_path(job_dir / row["path"], job_dir)
+            _publish_torrent_file(job_dir, path)
+    _drop_selected(job_dir, {r["index"] for r in rows if r["done"] and r["lib"]})
 
 
 def _torrent_ready_files(job_dir: Path) -> list[Path]:
@@ -1828,7 +1841,10 @@ def _run_torrent(job_id: str, source: str, select=None, auto_rest: bool = False,
         # Маркер: эта папка — торрент-задача, автоочистка (_cleanup_loop) её не трогает.
         (job_dir / ".torrent_job").touch()
         (job_dir / ".managed").touch()
-        (job_dir / ".verified").unlink(missing_ok=True)
+        # После паузы и рестарта прогресс staging читается из актуальной
+        # карты aria2. Из старой проверки берём только публикации.
+        if (job_dir / ".verified").is_file():
+            (job_dir / ".verified").replace(job_dir / ".verified.previous")
         if auto_rest:
             (job_dir / ".auto_rest").touch()
         is_magnet = source.startswith("magnet:")
@@ -1956,6 +1972,9 @@ def _run_torrent(job_id: str, source: str, select=None, auto_rest: bool = False,
         _verify_torrent_data(job_dir)
         with JOBS_LOCK:
             JOBS[job_id].update(state="processing")
+        rows = _torrent_status_files(job_dir)
+        if any(r["selected"] and not r["done"] for r in rows):
+            _publish_verified_selection(job_dir, rows)
         real = _torrent_ready_files(job_dir)
         total_size = sum(p.stat().st_size for p in real)
         if not _drain_torrent_to_library(job_id, job_dir):
@@ -2152,11 +2171,14 @@ def _torrent_data_paths(job_dir: Path, files: list[dict]) -> list[Path]:
     paths = []
     for f in files:
         path = _checked_work_path(job_dir / f["path"], job_dir)
-        if not path.is_file() and f["path"] in published and SHARE_PATH:
+        if f["path"] in published and SHARE_PATH:
             name = published[f["path"]]
             if not isinstance(name, str) or Path(name).name != name:
                 raise ValueError("Некорректная карта библиотеки")
-            path = _safe_share_file(name)
+            # aria2 может создать разреженный хвост предыдущей серии.
+            original = _safe_share_file(name)
+            if original.is_file() or not path.is_file():
+                path = original
         paths.append(path)
     return paths
 
@@ -2174,11 +2196,23 @@ def _torrent_signatures(paths: list[Path]) -> list:
 
 def _torrent_verified_progress(job_dir: Path, files: list[dict]) -> dict[int, int]:
     try:
-        saved = json.loads((job_dir / ".verified").read_text(encoding="utf-8"))
-        if (saved["meta"] != hashlib.sha256((job_dir / ".meta.torrent").read_bytes()).hexdigest()
-                or saved["signatures"] != _torrent_signatures(_torrent_data_paths(job_dir, files))):
+        verified = job_dir / ".verified"
+        previous = not verified.is_file()
+        if previous:
+            verified = job_dir / ".verified.previous"
+        saved = json.loads(verified.read_text(encoding="utf-8"))
+        if saved["meta"] != hashlib.sha256((job_dir / ".meta.torrent").read_bytes()).hexdigest():
             return {}
-        return {int(k): int(v) for k, v in saved["progress"].items()}
+        paths = _torrent_data_paths(job_dir, files)
+        current = _torrent_signatures(paths)
+        progress = {int(k): int(v) for k, v in saved["progress"].items()}
+        if not previous and saved["signatures"] == current:
+            return progress
+        # Изменения в staging не отменяют уже проверенную публикацию.
+        return {f["index"]: f["size"] for f, path, old, new in
+                zip(files, paths, saved["signatures"], current)
+                if old == new and new and path.parent == SHARE_PATH
+                and progress.get(f["index"]) == f["size"]}
     except (OSError, ValueError, KeyError, TypeError, HTTPException):
         return {}
 
@@ -2244,6 +2278,7 @@ def _verify_torrent_data(job_dir: Path):
     pending = job_dir / ".verified.part"
     pending.write_text(json.dumps(data), encoding="utf-8")
     pending.replace(job_dir / ".verified")
+    (job_dir / ".verified.previous").unlink(missing_ok=True)
 
 
 def _selected_indices(job_dir: Path):
@@ -2294,13 +2329,17 @@ def _torrent_status_files(job_dir: Path) -> list[dict]:
         paths = _torrent_data_paths(job_dir, expected)
     except (OSError, ValueError, KeyError, IndexError, TypeError, HTTPException):
         return []
-    progress = (_torrent_verified_progress(job_dir, expected) if (job_dir / ".verified").exists()
-                else _torrent_piece_progress(job_dir, expected))
+    progress = _torrent_verified_progress(job_dir, expected)
+    with JOBS_LOCK:
+        job_state = (JOBS.get(job_dir.name) or {}).get("state")
+    if not (job_dir / ".verified").exists():
+        live = _torrent_piece_progress(job_dir, expected)
+        progress.update({f["index"]: live[f["index"]] for f, path in zip(expected, paths)
+                         if path.parent != SHARE_PATH and f["index"] in live})
     selected = _selected_indices(job_dir)
     paused = _paused_indices(job_dir)
     published = _published_map(job_dir)
-    with JOBS_LOCK:
-        checking = (JOBS.get(job_dir.name) or {}).get("state") == "checking"
+    checking = job_state == "checking"
     rows = []
     for f, path in zip(expected, paths):
         index, size = f["index"], f["size"]
@@ -2552,7 +2591,9 @@ def torrent_add_files(job_id: str, req: TorrentAddFilesRequest):
     if not add <= valid:
         raise HTTPException(400, "Некорректные номера файлов")
     # Место нужно только под ДОбавленные файлы — уже скачанные лежат на диске.
-    _require_disk_space(_selected_size(str(meta), sorted(add)))
+    remaining = sum(max(0, r["size"] - (r["downloaded"] or 0))
+                    for r in rows if r["index"] in add)
+    _require_disk_space(remaining if rows else _selected_size(str(meta), sorted(add)))
     with JOBS_LOCK:
         job = JOBS.get(safe)
         if job and (job.get("deleting") or job.get("mutating")):
@@ -2571,15 +2612,15 @@ def torrent_add_files(job_id: str, req: TorrentAddFilesRequest):
             job["add_files"] = select
             job["pause"] = True
             return {"ok": True, "queued": True}
-        if (job_dir / ".paused").exists():
-            return {"ok": True}
+        (job_dir / ".paused").unlink(missing_ok=True)
         JOBS[safe] = {
             "state": "queued", "percent": None, "speed": None,
             "eta": None, "title": None, "filename": None, "error": None,
             "cancel": False, "total": None, "size": None, "type": "torrent",
         }
     threading.Thread(
-        target=_run_torrent, args=(safe, str(meta), sorted(select)), daemon=True).start()
+        target=_run_torrent, args=(safe, str(meta), sorted(select)),
+        kwargs={"check_integrity": True}, daemon=True).start()
     return {"ok": True}
 
 
@@ -2703,8 +2744,13 @@ def torrent_verify(job_id: str):
     def verify():
         try:
             _verify_torrent_data(job_dir)
+            _publish_verified_selection(job_dir, _torrent_status_files(job_dir))
+            complete = _selected_indices(job_dir) == set() and not _paused_indices(job_dir)
+            if complete:
+                (job_dir / ".paused").unlink(missing_ok=True)
             with JOBS_LOCK:
-                JOBS[job_id].update(state="paused", error=None)
+                JOBS[job_id].update(state="done" if complete else "paused", error=None,
+                                    in_library=complete, percent=100 if complete else None)
         except Exception as exc:
             with JOBS_LOCK:
                 JOBS[job_id].update(state="unknown", error=str(exc)[:200])
@@ -2746,15 +2792,19 @@ def torrent_resume(job_id: str, check_integrity: bool = False):
                      ("queued", "downloading", "processing")) >= JOB_CEILING:
         raise HTTPException(429, "Сейчас слишком много загрузок — попробуйте позже.")
     title = _torrent_root_name(meta) or "Торрент"
-    select = _selected_indices(job_dir)
-    if select == set():
-        raise HTTPException(409, "Нет выбранных файлов для продолжения")
     with JOBS_LOCK:
         job = JOBS.get(safe)
         if job and (job.get("mutating") or job.get("deleting") or job.get("state") in ("queued", "downloading", "processing", "checking")):
             raise HTTPException(409, "Раздача занята")
         if not (job_dir / ".torrent_job").is_file() or not meta.is_file():
             raise HTTPException(404, "Раздача не найдена")
+        select = _selected_indices(job_dir)
+        if select == set():
+            select = _paused_indices(job_dir)
+            if not select:
+                raise HTTPException(409, "Нет выбранных файлов для продолжения")
+            _write_indices(job_dir / ".selected", select)
+            _write_indices(job_dir / ".paused_files", set())
         (job_dir / ".paused").unlink(missing_ok=True)
         JOBS[safe] = {
             "state": "queued", "percent": None, "speed": None,

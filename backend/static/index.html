@@ -1162,7 +1162,7 @@ async function loadTorrentJobs() {
       const action = active ? '<button class="ghost small" data-torrent-act="pause">Пауза</button>'
         : ["paused", "interrupted", "error", "cancelled"].includes(t.state) ? '<button class="ghost small" data-torrent-act="resume">Продолжить</button>' : "";
       const verify = ["unknown", "paused", "interrupted", "error", "cancelled", "done"].includes(t.state)
-        ? '<button class="ghost small" data-torrent-act="verify">Проверить хэши</button>' : "";
+        ? '<button class="ghost small" data-torrent-act="verify" title="Проверить без скачивания и добавить готовые выбранные файлы в библиотеку">Проверить хэши</button>' : "";
       const deletion = el.dataset.deleting === "true"
         ? '<button class="ghost small" data-torrent-act="delete-keep">Удалить раздачу, сохранить файлы</button><button class="ghost small" data-torrent-act="delete-files">Удалить раздачу и файлы</button><button class="ghost small" data-torrent-act="delete-cancel">Отмена</button>'
         : '<button class="ghost small" data-torrent-act="delete">Удалить</button>';

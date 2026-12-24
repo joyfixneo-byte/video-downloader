@@ -7,7 +7,8 @@ from fastapi import HTTPException
 from test_instance_staging import instances, make_job
 
 
-def test_file_pause_resume_and_restart(instances, monkeypatch):
+@pytest.mark.parametrize("whole", [False, True])
+def test_file_pause_resume_and_restart(instances, monkeypatch, whole):
     app, _ = instances
     job_dir = make_job(app.STAGING_DIR, "aaa", torrent=True)
     app.JOBS["aaa"] = {"type": "torrent", "state": "downloading"}
@@ -16,14 +17,17 @@ def test_file_pause_resume_and_restart(instances, monkeypatch):
     assert app._torrent_status_files(job_dir)[0]["paused"]
     app._finish_pause("aaa", str(job_dir / ".meta.torrent"))
     assert app.JOBS["aaa"]["state"] == "paused"
-    with pytest.raises(HTTPException):
-        app.torrent_resume("aaa")
     app.JOBS.clear()
     workers = Mock()
     monkeypatch.setattr(app.threading, "Thread", workers)
     app._resume_interrupted_torrents()
     workers.assert_not_called()
-    app.torrent_add_files("aaa", app.TorrentAddFilesRequest(files=[1]))
+    (job_dir / ".paused").touch()
+    if whole:
+        app.torrent_resume("aaa")
+    else:
+        app.torrent_add_files("aaa", app.TorrentAddFilesRequest(files=[1]))
+    assert not (job_dir / ".paused").exists()
     assert app._selected_indices(job_dir) == {1}
     assert app._paused_indices(job_dir) == set()
     assert workers.call_count == 1
